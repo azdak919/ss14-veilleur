@@ -1,0 +1,95 @@
+name: Veilleur SS14
+
+# Vérifie toutes les 15 minutes que la VM du serveur SS14 n'est pas arrêtée, et la redémarre au besoin.
+# Suit la VM courante : tant qu'une A1 existe, seule l'A1 est surveillée (la Micro arrêtée exprès est laissée tranquille).
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Lecture seule : affiche l'état sans démarrer quoi que ce soit"
+        type: boolean
+        default: true
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: veilleur
+  cancel-in-progress: false
+
+jobs:
+  veiller:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+      PREFIXE: romano-fafard-ss14
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+    steps:
+      - name: Masquer les secrets
+        run: |
+          for v in "$OCI_USER" "$OCI_TENANCY" "$OCI_FINGERPRINT" "$OCI_REGION"; do echo "::add-mask::$v"; done
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+
+      - name: Installer l'OCI CLI
+        run: pip install -q oci-cli
+
+      - name: Configurer l'accès (clé écrite hors dépôt, jamais affichée)
+        run: |
+          umask 077
+          mkdir -p "$HOME/.oci"
+          printf '%s\n' "$OCI_KEY" > "$HOME/.oci/key.pem"
+          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' \
+            "$OCI_USER" "$OCI_FINGERPRINT" "$OCI_TENANCY" "$OCI_REGION" "$HOME/.oci/key.pem" > "$HOME/.oci/config"
+        env:
+          OCI_KEY: ${{ secrets.OCI_KEY }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+
+      - name: Vérifier les VM et démarrer celles qui sont arrêtées
+        env:
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+        run: |
+          set -euo pipefail
+          json="$(oci compute instance list -c "$OCI_TENANCY" --all --output json)"
+          # Instances du projet, hors résiliées. S'il existe une A1, on ne surveille qu'elle.
+          cibles="$(jq -c --arg p "$PREFIXE" '
+            [.data[] | select(.["display-name"] | startswith($p))
+                     | select(.["lifecycle-state"] | IN("TERMINATED","TERMINATING") | not)] as $tous
+            | ([$tous[] | select(.shape | startswith("VM.Standard.A1"))]) as $a1
+            | (if ($a1 | length) > 0 then $a1 else $tous end)
+            | map({id, nom: .["display-name"], etat: .["lifecycle-state"], forme: .shape})' <<< "$json")"
+          total="$(jq length <<< "$cibles")"
+          echo "Instances surveillées : $total"
+          jq -r '.[] | "- \(.nom) (\(.forme)) : \(.etat)"' <<< "$cibles"
+          if [ "$total" -eq 0 ]; then echo "::error::Aucune instance trouvée (accès ou nom à vérifier)."; exit 1; fi
+          echec=0
+          for id in $(jq -r '.[] | select(.etat == "STOPPED") | .id' <<< "$cibles"); do
+            echo "::add-mask::$id"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Lecture seule : une instance arrêtée serait démarrée."
+            else
+              echo "Instance arrêtée : démarrage demandé."
+              oci compute instance action --instance-id "$id" --action START >/dev/null || echec=1
+            fi
+          done
+          exit "$echec"
+
+      - name: Garder le minuteur actif (GitHub désactive les minuteurs après 60 jours sans activité)
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow enable veilleur.yml --repo "$GITHUB_REPOSITORY" || true
+
+      - name: Effacer la clé
+        if: always()
+        run: rm -f "$HOME/.oci/key.pem" "$HOME/.oci/config"
